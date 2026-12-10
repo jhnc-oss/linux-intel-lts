@@ -64,6 +64,7 @@ struct record_opts {
 	u64	      sample_user_vec_regs;
 	u32	      sample_intr_pred_regs;
 	u32	      sample_user_pred_regs;
+	u16	      sample_simd_regs_enabled;
 	u16	      sample_vec_reg_qwords;
 	u16	      sample_pred_reg_qwords;
 	u64	      default_interval;

@@ -169,6 +169,9 @@ name_to_simd_reg_mask(struct record_opts *opts, const char *to_match,
 			opts->sample_user_vec_regs = bitmap;
 	}
 
+	if (opts->sample_pred_reg_qwords || opts->sample_vec_reg_qwords)
+		opts->sample_simd_regs_enabled = 1;
+
 	return true;
 }
 
@@ -204,7 +207,7 @@ __parse_regs(const struct option *opt, const char *str, int unset, bool intr)
 	if (!str) {
 		*mode = mask;
 		if (abi & PERF_SAMPLE_REGS_ABI_SIMD)
-			opts->sample_pred_reg_qwords = 1;
+			opts->sample_simd_regs_enabled = 1;
 		return 0;
 	}
 
@@ -236,10 +239,8 @@ __parse_regs(const struct option *opt, const char *str, int unset, bool intr)
 
 		reg_mask = name_to_gp_reg_mask(s, mask, abi);
 		if (reg_mask) {
-			if (abi & PERF_SAMPLE_REGS_ABI_SIMD) {
-				opts->sample_pred_reg_qwords =
-					MAX(1, opts->sample_pred_reg_qwords);
-			}
+			if (abi & PERF_SAMPLE_REGS_ABI_SIMD)
+				opts->sample_simd_regs_enabled = 1;
 		} else {
 			matched = name_to_simd_reg_mask(opts, s, simd_mask,
 							intr, /*pred=*/false) ||
