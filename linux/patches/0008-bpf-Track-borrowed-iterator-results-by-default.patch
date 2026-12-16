@@ -1,0 +1,218 @@
+From 9f942f656ca1a7466141ac903f5b6d6eb586dfbb Mon Sep 17 00:00:00 2001
+From: Xu Yunxiang <xyx2021@mail.ustc.edu.cn>
+Date: Sat, 24 Oct 2026 18:06:46 +0800
+Subject: [PATCH 8/8] bpf: Track borrowed iterator results by default
+
+An open-coded iterator can return a struct pointer borrowed from its
+current element. The verifier has not tied such results to iterator
+state since the task_vma iterator was introduced, so a saved result
+can still be used after destroy. Commit bee9ef4a40a27 ("bpf: switch
+task_vma iterator from mmap_lock to per-VMA locks") also made next
+release the protection of the prior element. A later snapshot
+conversion made vm_file explicitly borrowed from that element.
+
+Associate non-RCU, non-acquired struct results with the iterator
+reference by default. Invalidate dependents before next forks its
+NULL and non-NULL paths, while retaining the iterator itself. Let
+destroy propagate child-reference errors. Add KF_ITER_RET_INDEPENDENT
+for results that outlive the current element, preserving existing
+RCU and acquired-reference rules.
+
+Trusted pointer field loads also need to preserve the source lifetime.
+Loading a trusted field does not acquire a reference to the pointed-to
+object. Set the field pointer's parent_id to the source's reference ID
+if the source is referenced, or inherit its parent_id if it is borrowed.
+This is a generic rule, including accesses unrelated to iterators. For
+example, the following access is now rejected:
+
+  file = bpf_get_task_exe_file(task);
+  if (!file)
+          return 0;
+  inode = file->f_inode;
+  bpf_put_file(file);
+  ino = inode->i_ino;
+
+The inode pointer borrows the file's lifetime. Releasing the acquired
+file reference removes that lifetime guarantee, so the verifier must
+invalidate the derived inode pointer as well. This does not imply that
+bpf_put_file() immediately frees the file or inode. Reading the inode
+while the file reference is held remains valid. Fields with independent
+RCU protection retain their existing lifetime rules.
+
+For an iterator result, the same propagation keeps trusted fields such
+as vm_file and f_inode tied to the current element. Propagate the backing
+object's lifetime through dynptr construction too, so its descendants
+remain in the invalidation graph. Share the invalidation traversal
+between next and release, so advancing the iterator preserves its own
+reference.
+
+Fixes: 4ac454682158 ("bpf: Introduce task_vma open-coded iterator kfuncs")
+Suggested-by: Amery Hung <ameryhung@gmail.com>
+Signed-off-by: Xu Yunxiang <xyx2021@mail.ustc.edu.cn>
+Signed-off-by: Alexei Starovoitov <ast@kernel.org>
+Reviewed-by: Amery Hung <ameryhung@gmail.com>
+Link: https://patch.msgid.link/20261024100647.2579244-2-xyx2021@mail.ustc.edu.cn
+
+[ 6.18 backport: the upstream fix builds on the reference tracking that
+  b7dd2b388657 ("bpf: Unify referenced object tracking in verifier") and
+  308c7a0ae885 introduced (reg parent_id, DFS invalidation in
+  release_reference()), which 6.18 does not have. Reimplemented with the
+  same rules on top of 6.18: add a parent_id to bpf_reg_state that is only
+  used for invalidation (it is not a reference: ref_obj_id cannot be used,
+  or a borrowed vm_file would be accepted by bpf_put_file()), reset with
+  id/ref_obj_id and compared with check_ids() in regs_exact() and regsafe().
+  - bpf_iter_<type>_next(): a non-RCU, non-acquired struct result gets the
+    iterator's reference id as parent_id, and next() invalidates the
+    results of the previous call before the NULL/non-NULL fork.
+  - A trusted, non-RCU/percpu/user field loaded from a referenced pointer
+    gets its ref_obj_id as parent_id, from a borrowed one its parent_id.
+  - release_reference(), and so iterator destroy, invalidates the pointers
+    whose parent_id is the released id.
+  The lifetime of the backing object is not propagated through dynptr
+  construction and KF_ITER_RET_INDEPENDENT is not added: no 6.18 dynptr
+  constructor takes such an object and no 6.18 iterator would use the
+  flag. The unmark_stack_slots_iter() error propagation is not needed. ]
+(cherry picked from commit d09c2aa3109f5cb1d0be7d382231ab5d58583cad)
+
+Signed-off-by: Yogesh Gaur <yogesh.gaur@intel.com>
+---
+ include/linux/bpf_verifier.h |  8 ++++++++
+ kernel/bpf/verifier.c        | 37 ++++++++++++++++++++++++++++++++++--
+ 2 files changed, 43 insertions(+), 2 deletions(-)
+
+diff --git a/include/linux/bpf_verifier.h b/include/linux/bpf_verifier.h
+index 66b625657dcd7..a30b386708402 100644
+--- a/include/linux/bpf_verifier.h
++++ b/include/linux/bpf_verifier.h
+@@ -194,6 +194,14 @@ struct bpf_reg_state {
+ 	 * allowed and has the same effect as bpf_sk_release(sk).
+ 	 */
+ 	u32 ref_obj_id;
++	/* For a pointer whose object lives only as long as another one, the
++	 * id of that object: the reference id of an iterator whose next()
++	 * returned it, or the ref_obj_id / parent_id of the trusted pointer it
++	 * was loaded from. When that id is released, or the iterator moves on,
++	 * the pointer is invalidated. It is not a reference: nothing releases
++	 * it.
++	 */
++	u32 parent_id;
+ 	/* Inside the callee two registers can be both PTR_TO_STACK like
+ 	 * R1=fp-8 and R2=fp-8, but one of them points to this function stack
+ 	 * while another to the caller's stack. To differentiate them 'frameno'
+diff --git a/kernel/bpf/verifier.c b/kernel/bpf/verifier.c
+index d0b6aeab98548..a1dd1a9c86e84 100644
+--- a/kernel/bpf/verifier.c
++++ b/kernel/bpf/verifier.c
+@@ -205,6 +205,7 @@ struct bpf_verifier_stack_elem {
+ static int acquire_reference(struct bpf_verifier_env *env, int insn_idx);
+ static int release_reference_nomark(struct bpf_verifier_state *state, int ref_obj_id);
+ static int release_reference(struct bpf_verifier_env *env, int ref_obj_id);
++static void invalidate_borrowed_refs(struct bpf_verifier_env *env, u32 id);
+ static void invalidate_non_owning_refs(struct bpf_verifier_env *env);
+ static bool in_rbtree_lock_required_cb(struct bpf_verifier_env *env);
+ static int ref_set_non_owning(struct bpf_verifier_env *env,
+@@ -2208,6 +2209,7 @@ static void __mark_reg_known(struct bpf_reg_state *reg, u64 imm)
+ 	       offsetof(struct bpf_reg_state, var_off) - sizeof(reg->type));
+ 	reg->id = 0;
+ 	reg->ref_obj_id = 0;
++	reg->parent_id = 0;
+ 	___mark_reg_known(reg, imm);
+ }
+ 
+@@ -2867,6 +2869,7 @@ static void __mark_reg_unknown_imprecise(struct bpf_reg_state *reg)
+ 	reg->type = SCALAR_VALUE;
+ 	reg->id = 0;
+ 	reg->ref_obj_id = 0;
++	reg->parent_id = 0;
+ 	reg->var_off = tnum_unknown;
+ 	reg->frameno = 0;
+ 	reg->precise = false;
+@@ -7554,9 +7557,15 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
+ 	}
+ 
+ 	if (atype == BPF_READ && value_regno >= 0) {
++		/* A trusted field lives as long as the object it is loaded from */
++		u32 parent_id = reg->ref_obj_id ?: reg->parent_id;
++
+ 		ret = mark_btf_ld_reg(env, regs, value_regno, ret, reg->btf, btf_id, flag);
+ 		if (ret < 0)
+ 			return ret;
++		if ((regs[value_regno].type & PTR_TRUSTED) &&
++		    !(regs[value_regno].type & (MEM_RCU | MEM_PERCPU | MEM_USER)))
++			regs[value_regno].parent_id = parent_id;
+ 	}
+ 
+ 	return 0;
+@@ -9124,6 +9133,10 @@ static int process_iter_arg(struct bpf_verifier_env *env, int regno, int insn_id
+ 		meta->iter.frameno = reg->frameno;
+ 		meta->ref_obj_id = iter_ref_obj_id(env, reg, spi);
+ 
++		/* The iterator stays. What was borrowed from the previous element goes. */
++		if (is_iter_next_kfunc(meta))
++			invalidate_borrowed_refs(env, meta->ref_obj_id);
++
+ 		if (is_iter_destroy_kfunc(meta)) {
+ 			err = unmark_stack_slots_iter(env, reg, nr_slots);
+ 			if (err)
+@@ -10696,6 +10709,20 @@ static int release_reference_nomark(struct bpf_verifier_state *state, int ref_ob
+  *
+  * This is the release function corresponding to acquire_reference(). Idempotent.
+  */
++/* Invalidate the pointers whose lifetime ends with object @id */
++static void invalidate_borrowed_refs(struct bpf_verifier_env *env, u32 id)
++{
++	struct bpf_func_state *state;
++	struct bpf_reg_state *reg;
++
++	if (!id)
++		return;
++	bpf_for_each_reg_in_vstate(env->cur_state, state, reg, ({
++		if (reg->parent_id == id)
++			mark_reg_invalid(env, reg);
++	}));
++}
++
+ static int release_reference(struct bpf_verifier_env *env, int ref_obj_id)
+ {
+ 	struct bpf_verifier_state *vstate = env->cur_state;
+@@ -10711,6 +10738,7 @@ static int release_reference(struct bpf_verifier_env *env, int ref_obj_id)
+ 		if (reg->ref_obj_id == ref_obj_id)
+ 			mark_reg_invalid(env, reg);
+ 	}));
++	invalidate_borrowed_refs(env, ref_obj_id);
+ 
+ 	return 0;
+ }
+@@ -14617,6 +14645,9 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
+ 					regs[BPF_REG_0].type |= MEM_RCU;
+ 				else
+ 					regs[BPF_REG_0].type |= PTR_TRUSTED;
++				/* The result is borrowed from the current element */
++				if (!(regs[BPF_REG_0].type & MEM_RCU) && !is_kfunc_acquire(&meta))
++					regs[BPF_REG_0].parent_id = meta.ref_obj_id;
+ 			}
+ 		}
+ 
+@@ -19461,7 +19492,8 @@ static bool regs_exact(const struct bpf_reg_state *rold,
+ {
+ 	return memcmp(rold, rcur, offsetof(struct bpf_reg_state, id)) == 0 &&
+ 	       check_ids(rold->id, rcur->id, idmap) &&
+-	       check_ids(rold->ref_obj_id, rcur->ref_obj_id, idmap);
++	       check_ids(rold->ref_obj_id, rcur->ref_obj_id, idmap) &&
++	       check_ids(rold->parent_id, rcur->parent_id, idmap);
+ }
+ 
+ enum exact_level {
+@@ -19588,7 +19620,8 @@ static bool regsafe(struct bpf_verifier_env *env, struct bpf_reg_state *rold,
+ 		       range_within(rold, rcur) &&
+ 		       tnum_in(rold->var_off, rcur->var_off) &&
+ 		       check_ids(rold->id, rcur->id, idmap) &&
+-		       check_ids(rold->ref_obj_id, rcur->ref_obj_id, idmap);
++		       check_ids(rold->ref_obj_id, rcur->ref_obj_id, idmap) &&
++		       check_ids(rold->parent_id, rcur->parent_id, idmap);
+ 	case PTR_TO_PACKET_META:
+ 	case PTR_TO_PACKET:
+ 		/* We must have at least as much range as the old ptr
+-- 
+2.53.0
+

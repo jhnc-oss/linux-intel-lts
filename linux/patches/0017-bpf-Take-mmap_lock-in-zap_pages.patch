@@ -1,4 +1,4 @@
-From 5a73fb5faea4188df2972e068940ffb4d2b3519c Mon Sep 17 00:00:00 2001
+From 1edfaea73e5620ac50d97fb5526bc80369cb00ce Mon Sep 17 00:00:00 2001
 From: Alexei Starovoitov <ast@kernel.org>
 Date: Thu, 28 May 2026 15:20:14 -0700
 Subject: [PATCH 17/20] bpf: Take mmap_lock in zap_pages()
@@ -35,16 +35,20 @@ Signed-off-by: Alexei Starovoitov <ast@kernel.org>
   user VMAs and free the pages. User PTEs hold their own page references
   (vm_insert_page()), so freeing after the zap is safe. bpf_arena_free_pages()
   is KF_SLEEPABLE in 6.18, so mmap_read_lock() is allowed there. ]
+[ kernel-lts-cve series refresh for v6.18.68: Context only: stable
+  6f52e6cf3486 "bpf: Don't let bpf_arena_free_pages() see a half-set
+  user range" reads user_vm_start once at the top of arena_free_pages();
+  our changes to that function are unchanged. ]
 (cherry picked from commit 80b89d0226a05e8b67969de99c31b51fcd54f76a)
 ---
  kernel/bpf/arena.c | 86 ++++++++++++++++++++++++++++++++++++++++------
  1 file changed, 76 insertions(+), 10 deletions(-)
 
 diff --git a/kernel/bpf/arena.c b/kernel/bpf/arena.c
-index 51227c8d2b1e4..e27a3144e6c34 100644
+index 71ee5ea8cbde5..f3fe54b515086 100644
 --- a/kernel/bpf/arena.c
 +++ b/kernel/bpf/arena.c
-@@ -50,6 +50,8 @@ struct bpf_arena {
+@@ -51,6 +51,8 @@ struct bpf_arena {
  	struct range_tree rt;
  	struct list_head vma_list;
  	struct mutex lock;
@@ -53,7 +57,7 @@ index 51227c8d2b1e4..e27a3144e6c34 100644
  };
  
  u64 bpf_arena_get_kern_vm_start(struct bpf_arena *arena)
-@@ -144,6 +146,7 @@ static struct bpf_map *arena_map_alloc(union bpf_attr *attr)
+@@ -145,6 +147,7 @@ static struct bpf_map *arena_map_alloc(union bpf_attr *attr)
  		goto err;
  	}
  	mutex_init(&arena->lock);
@@ -61,7 +65,7 @@ index 51227c8d2b1e4..e27a3144e6c34 100644
  
  	return &arena->map;
  err:
-@@ -223,6 +226,7 @@ struct vma_list {
+@@ -224,6 +227,7 @@ struct vma_list {
  	struct vm_area_struct *vma;
  	struct list_head head;
  	refcount_t mmap_count;
@@ -69,7 +73,7 @@ index 51227c8d2b1e4..e27a3144e6c34 100644
  };
  
  static int remember_vma(struct bpf_arena *arena, struct vm_area_struct *vma)
-@@ -235,6 +239,7 @@ static int remember_vma(struct bpf_arena *arena, struct vm_area_struct *vma)
+@@ -236,6 +240,7 @@ static int remember_vma(struct bpf_arena *arena, struct vm_area_struct *vma)
  	refcount_set(&vml->mmap_count, 1);
  	vma->vm_private_data = vml;
  	vml->vma = vma;
@@ -77,7 +81,7 @@ index 51227c8d2b1e4..e27a3144e6c34 100644
  	list_add(&vml->head, &arena->vma_list);
  	return 0;
  }
-@@ -517,16 +522,67 @@ static long arena_alloc_pages(struct bpf_arena *arena, long uaddr, long page_cnt
+@@ -523,11 +528,60 @@ static long arena_alloc_pages(struct bpf_arena *arena, long uaddr, long page_cnt
   */
  static void zap_pages(struct bpf_arena *arena, long uaddr, long page_cnt)
  {
@@ -141,14 +145,16 @@ index 51227c8d2b1e4..e27a3144e6c34 100644
  }
  
  static void arena_free_pages(struct bpf_arena *arena, long uaddr, long page_cnt)
- {
+@@ -535,6 +589,8 @@ static void arena_free_pages(struct bpf_arena *arena, long uaddr, long page_cnt)
+ 	/* The first mmap() may be setting the user range right now */
+ 	u64 user_vm_start = READ_ONCE(arena->user_vm_start);
  	u64 full_uaddr, uaddr_end;
 +	struct llist_head free_pages;
 +	struct llist_node *pos, *t;
  	long kaddr, pgoff, i;
  	struct page *page;
  
-@@ -542,21 +598,32 @@ static void arena_free_pages(struct bpf_arena *arena, long uaddr, long page_cnt)
+@@ -550,21 +606,32 @@ static void arena_free_pages(struct bpf_arena *arena, long uaddr, long page_cnt)
  
  	page_cnt = (uaddr_end - full_uaddr) >> PAGE_SHIFT;
  
@@ -187,7 +193,7 @@ index 51227c8d2b1e4..e27a3144e6c34 100644
  		if (page_cnt == 1 && page_mapped(page)) /* mapped by some user process */
  			/* Optimization for the common case of page_cnt==1:
  			 * If page wasn't mapped into some user vma there
-@@ -564,7 +631,6 @@ static void arena_free_pages(struct bpf_arena *arena, long uaddr, long page_cnt)
+@@ -572,7 +639,6 @@ static void arena_free_pages(struct bpf_arena *arena, long uaddr, long page_cnt)
  			 * page_cnt is big it's faster to do the batched zap.
  			 */
  			zap_pages(arena, full_uaddr, 1);
@@ -196,5 +202,5 @@ index 51227c8d2b1e4..e27a3144e6c34 100644
  	}
  }
 -- 
-2.34.1
+2.53.0
 

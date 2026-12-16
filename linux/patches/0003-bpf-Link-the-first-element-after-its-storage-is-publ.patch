@@ -1,0 +1,82 @@
+From a28d5e5fb82d1dc4f1c816c918a5ed6630a3d688 Mon Sep 17 00:00:00 2001
+From: Alexei Starovoitov <ast@kernel.org>
+Date: Sat, 17 Oct 2026 16:37:18 +0000
+Subject: [PATCH 3/8] bpf: Link the first element after its storage is
+ published
+
+bpf_local_storage_alloc() links the first element of a new storage to the
+bucket of its map, and then publishes the storage in the owner with
+cmpxchg().  If another cpu has been faster, the element is taken out of
+the bucket again and is freed together with the storage.
+
+In between the iterator over a sk_storage map can find the element.  It
+stays linked to a storage that points to the socket, but the socket knows
+nothing of that storage: bpf_sk_storage_free() neither unlinks the element
+nor waits for anybody who uses the storage.  So nothing tells the iterator
+that the socket has gone away.
+
+Three cpus that create the first storage of a new AF_UNIX socket at the
+same time, and a fourth that reads the iterator, are enough: in 20 seconds
+its program was shown some 4000 elements of storages that had lost.  If the
+socket is closed in time, the program is handed a freed socket.
+
+Link the element once the storage is published.  Both happens under the
+lock of the bucket, which holds off whoever finds the element through the
+owner and wants to unlink it.
+
+Fixes: c69d2ddb2072 ("bpf: Using rcu_read_lock for bpf_sk_storage_map iterator")
+Signed-off-by: Alexei Starovoitov <ast@kernel.org>
+Link: https://patch.msgid.link/20261017163745.3341787-17-alexei.starovoitov@gmail.com
+
+[ 6.18 backport: upstream links first_selem to the bucket only after
+  cmpxchg() has published the storage, holding b->lock so that those who
+  find first_selem through the owner wait to unlink it. In 6.18
+  bpf_selem_unlink_map() returns early, without b->lock, for an element
+  that is not linked to the map yet, so linking late would let a
+  concurrent delete free an element that is linked afterwards. Keep the
+  6.18 order instead, and on the -EAGAIN path unlink first_selem from the
+  storage that lost under its lock as well. The sk_storage map iterator
+  (previous patch) takes the owner only of an element that is still linked
+  to its storage under that lock, so it skips the element; while it is
+  linked the caller of bpf_local_storage_alloc() still holds the owner.
+  The losing storage and element of a sk_storage map are freed with
+  kfree_rcu() (no bpf_ma), so RCU readers of the bucket stay safe. ]
+(cherry picked from commit bd897919e4dc18bbfdfc58b696fb948b8bc2c79a)
+
+Signed-off-by: Yogesh Gaur <yogesh.gaur@intel.com>
+---
+ kernel/bpf/bpf_local_storage.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/kernel/bpf/bpf_local_storage.c b/kernel/bpf/bpf_local_storage.c
+index 9fb26ae066f54..815902d32cf3d 100644
+--- a/kernel/bpf/bpf_local_storage.c
++++ b/kernel/bpf/bpf_local_storage.c
+@@ -487,6 +487,7 @@ int bpf_local_storage_alloc(void *owner,
+ {
+ 	struct bpf_local_storage *prev_storage, *storage;
+ 	struct bpf_local_storage **owner_storage_ptr;
++	unsigned long flags;
+ 	int err;
+ 
+ 	err = mem_charge(smap, owner, sizeof(*storage));
+@@ -526,6 +527,16 @@ int bpf_local_storage_alloc(void *owner,
+ 	prev_storage = cmpxchg(owner_storage_ptr, NULL, storage);
+ 	if (unlikely(prev_storage)) {
+ 		bpf_selem_unlink_map(first_selem);
++		/*
++		 * The iterator over a sk_storage map may have found first_selem
++		 * through the map. The owner knows nothing of this storage and
++		 * does not wait for its users, so unlink first_selem from it
++		 * under its lock: the iterator only takes the owner of an
++		 * element that is still linked to its storage.
++		 */
++		raw_spin_lock_irqsave(&storage->lock, flags);
++		hlist_del_init_rcu(&first_selem->snode);
++		raw_spin_unlock_irqrestore(&storage->lock, flags);
+ 		err = -EAGAIN;
+ 		goto uncharge;
+ 
+-- 
+2.53.0
+

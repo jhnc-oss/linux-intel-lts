@@ -1,0 +1,126 @@
+From 810cff1692a35c3cd26de14bcec3f5af327c3388 Mon Sep 17 00:00:00 2001
+From: Josef Bacik <josef@toxicpanda.com>
+Date: Sat, 17 Oct 2026 23:09:37 +0000
+Subject: [PATCH 7/8] bpf: Keep values of a dead owner for sleepable programs
+
+bpf_local_storage_destroy() frees the elements of an owner behind a plain
+RCU grace period, on the ground that no program can refer to an owner that
+goes away.  But the pointer that bpf_task_storage_get() and its like
+return stays valid for the verifier after the program has released the
+owner, or has left the bpf_rcu_read_lock() section it had the owner from.
+A sleepable program is in no RCU read side critical section, so it can
+write to the value after the owner has died and the element was freed:
+
+  BUG: KASAN: slab-use-after-free in _copy_from_user+0x42/0xa0
+  Write of size 8 at addr ffff8880074404a8 by task lsuaf/55
+
+Free the element behind an RCU Tasks Trace grace period if sleepable code
+may use the map.  A program that a map is bound to was loaded, and counted
+in map->sleepable_refcnt, before it got a value from the live owner, and
+stays counted until a grace period behind its last run.
+
+A program can also get at a storage map by a lookup in an outer map.  Then
+only the outer map is counted, its programs can come after the inner map
+was put into it, and can hold on to the inner map after it was taken out.
+So note in a map that it has been an inner map, and treat it like one with
+sleepable users from then on.
+
+The same goes for what the special fields of the value hold.  The page of
+a uptr has to stay pinned, and a kptr which the program stores after the
+owner has died has to be released.  Leave the fields, and the smap that it
+takes to free them, to bpf_selem_free_trace_rcu(), as bpf_selem_unlink()
+does.  bpf_local_storage_map_free() waits for that callback, and leaves
+smap alone if it comes across such an element.
+
+Elements of such maps now wait for sleepable programs that are running
+when their owner dies.  Other maps are freed as before.
+
+Fixes: dcf456c9a095 ("bpf: Fix usage of trace RCU in local storage.")
+Signed-off-by: Josef Bacik <josef@toxicpanda.com>
+Signed-off-by: Alexei Starovoitov <ast@kernel.org>
+Link: https://patch.msgid.link/20261017230950.802052-4-alexei.starovoitov@gmail.com
+
+[ 6.18 backport: 6.18 has no bpf_selem_unlink_nofail(); its
+  bpf_local_storage_destroy() unlinks the elements under the storage lock
+  and frees them with bpf_selem_free_list(..., reuse_now = true). Free each
+  element there with reuse_now = false when its map has sleepable users or
+  has been an inner map. For bpf_ma maps (task and cgroup storage) that
+  already leaves the special fields to bpf_selem_free_trace_rcu(), and
+  bpf_local_storage_map_free() already does rcu_barrier_tasks_trace() for
+  them; 6.18 does not reset SDATA(selem)->smap on unlink, so the smap
+  handling of the upstream patch is not needed. For non-bpf_ma maps (sk and
+  inode storage) the element is freed behind RCU Tasks Trace while its
+  fields are freed right away, as on the 6.18 bpf_selem_unlink() path. ]
+(cherry picked from commit f693030a187b56a3946b36521bb90d785f906669)
+
+Signed-off-by: Yogesh Gaur <yogesh.gaur@intel.com>
+---
+ include/linux/bpf.h            |  1 +
+ kernel/bpf/bpf_local_storage.c | 18 +++++++++++++++++-
+ kernel/bpf/map_in_map.c        |  7 +++++--
+ 3 files changed, 23 insertions(+), 3 deletions(-)
+
+diff --git a/include/linux/bpf.h b/include/linux/bpf.h
+index 551c36576ee9b..bf99b64055699 100644
+--- a/include/linux/bpf.h
++++ b/include/linux/bpf.h
+@@ -334,6 +334,7 @@ struct bpf_map {
+ 	bool frozen; /* write-once; write-protected by freeze_mutex */
+ 	bool free_after_mult_rcu_gp;
+ 	bool free_after_rcu_gp;
++	bool was_inner_map;
+ 	atomic64_t sleepable_refcnt;
+ 	s64 __percpu *elem_count;
+ 	u64 cookie; /* write-once */
+diff --git a/kernel/bpf/bpf_local_storage.c b/kernel/bpf/bpf_local_storage.c
+index 815902d32cf3d..6b8f12f50d2d0 100644
+--- a/kernel/bpf/bpf_local_storage.c
++++ b/kernel/bpf/bpf_local_storage.c
+@@ -777,7 +777,23 @@ void bpf_local_storage_destroy(struct bpf_local_storage *local_storage)
+ 	}
+ 	raw_spin_unlock_irqrestore(&local_storage->lock, flags);
+ 
+-	bpf_selem_free_list(&free_selem_list, true);
++	/*
++	 * A sleepable program is in no RCU read side critical section and can
++	 * still use, and fill, a value that it got before it let go of the
++	 * owner. Free the element of a map that sleepable code may use behind
++	 * an RCU Tasks Trace grace period, as bpf_selem_unlink() does. A map
++	 * that has been an inner map counts as such: the programs of its outer
++	 * maps are not counted in its sleepable_refcnt.
++	 */
++	hlist_for_each_entry_safe(selem, n, &free_selem_list, free_node) {
++		struct bpf_local_storage_map *smap;
++		bool sleepable_users;
++
++		smap = rcu_dereference_check(SDATA(selem)->smap, bpf_rcu_lock_held());
++		sleepable_users = atomic64_read(&smap->map.sleepable_refcnt) ||
++				  READ_ONCE(smap->map.was_inner_map);
++		bpf_selem_free(selem, smap, !sleepable_users);
++	}
+ 
+ 	if (free_storage)
+ 		bpf_local_storage_free(local_storage, storage_smap, bpf_ma, true);
+diff --git a/kernel/bpf/map_in_map.c b/kernel/bpf/map_in_map.c
+index d2cbab4bdf644..edad013d260c7 100644
+--- a/kernel/bpf/map_in_map.c
++++ b/kernel/bpf/map_in_map.c
+@@ -106,10 +106,13 @@ void *bpf_map_fd_get_ptr(struct bpf_map *map,
+ 		return ERR_PTR(-ENOTSUPP);
+ 
+ 	inner_map_meta = map->inner_map_meta;
+-	if (inner_map_meta->ops->map_meta_equal(inner_map_meta, inner_map))
++	if (inner_map_meta->ops->map_meta_equal(inner_map_meta, inner_map)) {
+ 		bpf_map_inc(inner_map);
+-	else
++		/* Its users are those of the outer maps from now on */
++		WRITE_ONCE(inner_map->was_inner_map, true);
++	} else {
+ 		inner_map = ERR_PTR(-EINVAL);
++	}
+ 
+ 	return inner_map;
+ }
+-- 
+2.53.0
+
